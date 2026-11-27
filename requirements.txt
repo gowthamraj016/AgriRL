@@ -1,0 +1,10 @@
+# AgriRL: Adaptive Pest Management via Vision-Inspired Reinforcement Learning
+# Core Dependencies
+gymnasium>=1.0.0
+stable-baselines3>=2.3.0
+sb3-contrib>=2.9.0
+torch>=2.0.0
+pandas>=2.0.0
+numpy>=1.24.0
+matplotlib>=3.7.0
+seaborn>=0.12.0

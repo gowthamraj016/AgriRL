@@ -1,0 +1,808 @@
+AgriRL Project: Code-Grounded Explanation of PPO, TRPO, and DDQN
+==================================================================
+
+This document is based only on what is implemented in the provided code files and results. It does not assume missing values or invent hyperparameters, reward terms, or training details.
+
+Relevant project files:
+- agrirl_env.py
+- train_ppo.py
+- trpo_experiment/train_trpo.py
+- ddqn_experiment/train_ddqn.py
+- trpo_experiment/evaluate_compare.py
+- all_comparison/comparison_summary.csv
+
+
+1. Common project structure across all three models
+---------------------------------------------------
+
+All three algorithms train on the same custom environment: AgGymEnv from agrirl_env.py.
+
+Environment:
+- Class: AgGymEnv(gym.Env)
+- Registered as: AgGym-v0
+- Max episode steps: 25
+- Source: agrirl_env.py
+
+The environment is agricultural and sequential. It models crop/pest dynamics over a simulated growing season.
+
+Observation/state space:
+- Observation space: Box(low=0.0, high=1.0, shape=(9,), dtype=np.float32)
+- This means the model receives a 9-dimensional continuous vector for each step.
+
+Exact observation vector used in _get_obs():
+1. pest_damage / 100.0
+2. crop_health / 100.0
+3. crop_stress / 100.0
+4. temperature / 50.0
+5. humidity / 100.0
+6. soil_moisture / 100.0
+7. NDVI (clipped to [0,1])
+8. (crop_growth_stage - 1.0) / 3.0
+9. pest_hotspots (0 or 1)
+
+The environment loads agricultural data from agriculture_dataset.csv and builds the state from fields such as:
+- Pest_Damage
+- Crop_Stress_Indicator
+- Crop_Health_Label
+- Temperature
+- Humidity
+- Soil_Moisture
+- NDVI
+- Crop_Growth_Stage
+- Pest_Hotspots
+- Rainfall
+
+The code derives:
+- Crop_Stress = Crop_Stress_Indicator
+- Crop_Health = 100.0 - Crop_Stress
+
+Action space:
+- spaces.Discrete(4)
+- actions are integers 0,1,2,3
+- action names:
+  - 0: No Treatment
+  - 1: Low Treatment
+  - 2: Medium Treatment
+  - 3: High Treatment
+
+Reward logic:
+The reward is computed inside step() in agrirl_env.py. The actual code is:
+
+pest_reduction = max(0.0, pest_damage_prev - pest_damage_next) / 100.0
+pest_control_benefit = (4.0 * pest_reduction) + (2.5 * (1.0 - pest_damage_next / 100.0))
+crop_health_benefit = 2.5 * (crop_health_next / 100.0)
+treatment_cost = self.TREATMENT_COST[action]
+
+Excessive-treatment penalty:
+- if action == 3:
+  - if pest_damage_prev < 25.0: excessive_penalty = 4.00
+  - elif pest_damage_prev < 40.0: excessive_penalty = 2.50
+  - elif pest_damage_prev < 55.0: excessive_penalty = 1.30
+- elif action == 2:
+  - if pest_damage_prev < 20.0: excessive_penalty = 2.50
+  - elif pest_damage_prev < 32.0: excessive_penalty = 1.00
+- elif action == 1:
+  - if pest_damage_prev < 18.0: excessive_penalty = 0.60
+
+Untreated severe pest penalty:
+- if pest_damage_prev > 40.0 and action == 0:
+  - untreated_penalty = 1.20 + 0.04 * (pest_damage_prev - 40.0)
+- if pest_damage_prev > 60.0:
+  - if action == 0:
+    - untreated_penalty = 3.20 + 0.05 * (pest_damage_prev - 60.0)
+  - elif action == 1:
+    - untreated_penalty = 1.80
+
+Final reward:
+- total_reward = pest_control_benefit + crop_health_benefit - treatment_cost - excessive_penalty - untreated_penalty
+
+This means the reward rewards:
+- pest reduction
+- crop health
+and penalizes:
+- treatment cost
+- over-spraying
+- severe failure to treat when pests are high
+
+Episode dynamics:
+- state is reset to a random row from dataset
+- action taken
+- environment updates pest damage and crop health
+- step counter increments
+- terminated if crop_health_next <= 5.0
+- truncated if current_step >= max_episode_steps
+
+This is the general RL loop for all algorithms:
+
+State
+↓
+Agent selects action
+↓
+Environment executes action
+↓
+Reward calculated
+↓
+New state
+↓
+Experience stored/used
+↓
+Model updated
+↓
+Repeat
+
+
+2. PPO (Proximal Policy Optimization)
+------------------------------------
+
+2.1 What it is
+PPO is a policy-gradient RL algorithm implemented via Stable Baselines 3 PPO.
+
+The actual training call is in train_ppo.py:
+- model = PPO(...)
+
+The code comments describe PPO as using:
+- stable policy descent
+- clipping to prevent destructive updates
+- entropy regularization for exploration
+
+2.2 Environment used
+The environment is the same custom environment:
+- AgGymEnv(mode="train", seed=seed)
+
+2.3 Observation space
+From agrirl_env.py:
+- shape = (9,)
+- low = 0.0
+- high = 1.0
+- dtype = np.float32
+
+The exact 9 normalized state dimensions are:
+1. pest_damage / 100.0
+2. crop_health / 100.0
+3. crop_stress / 100.0
+4. temperature / 50.0
+5. humidity / 100.0
+6. soil_moisture / 100.0
+7. NDVI (clipped to [0,1])
+8. (crop_growth_stage - 1.0) / 3.0
+9. pest_hotspots (0 or 1)
+
+Normalization:
+- applied explicitly in _get_obs()
+- all numeric features are scaled to [0,1]
+- NDVI is clipped to [0,1]
+
+2.4 Action space
+The exact action space:
+- Discrete(4)
+
+Available actions:
+- 0: No Treatment
+- 1: Low Treatment
+- 2: Medium Treatment
+- 3: High Treatment
+
+Effect in environment:
+- treated in _compute_state_dependent_efficacy()
+- action 0 => 0 efficacy
+- action 1 => low efficacy, state-dependent
+- action 2 => medium efficacy, state-dependent
+- action 3 => high efficacy, state-dependent
+
+The environment also adds:
+- phytotoxicity for heavy spraying on healthy/low-pest crop
+- pest hotspot clearing for medium/high treatment
+- higher cost for higher intensity action
+
+2.5 Reward function
+Exact components in agrirl_env.py:
+
+pest_reduction = max(0.0, pest_damage_prev - pest_damage_next) / 100.0
+pest_control_benefit = (4.0 * pest_reduction) + (2.5 * (1.0 - pest_damage_next / 100.0))
+crop_health_benefit = 2.5 * (crop_health_next / 100.0)
+treatment_cost = self.TREATMENT_COST[action]
+
+Excessive treatment penalty:
+- action 3 severe penalty if pest pressure low
+- action 2 penalty if pest pressure low
+- action 1 penalty if pest pressure low
+
+Untreated pest penalty:
+- if pest_damage_prev > 40 and action == 0: penalty increases
+- if pest_damage_prev > 60 and action == 0: larger penalty
+- if pest_damage_prev > 60 and action == 1: penalty also applied
+
+Final reward:
+- pest_control_benefit + crop_health_benefit - treatment_cost - excessive_penalty - untreated_penalty
+
+Why each component is included:
+- pest control benefit: encourage reduction of infestation
+- crop health benefit: encourage healthy crop state
+- treatment cost: discourage expensive treatment
+- excessive penalty: discourage unnecessary spraying
+- untreated penalty: discourage ignoring severe pest damage
+
+2.6 How one episode works
+At reset:
+- environment picks a random dataset row
+- initial state values are loaded
+
+Then in each step:
+- state is observed
+- PPO policy produces action probabilities and picks an action
+- environment executes action
+- effect is computed with state-dependent efficacy
+- pest and crop state update
+- reward is calculated
+- new state is returned
+
+Episode ends if:
+- crop health falls to 5 or below
+- or 25 steps reached
+
+2.7 PPO training process
+Actual training values from train_ppo.py:
+- total_timesteps = 60000
+- seed = 42
+- model_save_path = models/agrirl_ppo_improved.zip
+- log_csv_path = logs/training_log.csv
+
+Hyperparameters from code:
+- learning_rate = 3e-4
+- n_steps = 512
+- batch_size = 64
+- n_epochs = 10
+- gamma = 0.99
+- gae_lambda = 0.95
+- clip_range = 0.20
+- ent_coef = 0.02
+- verbose = 1
+- device = cpu
+
+Policy architecture:
+- policy = MlpPolicy
+- The code comments mention 64x64 but the exact policy_kwargs for custom network is not explicitly given in the final PPO call
+- Therefore: network architecture is MlpPolicy; exact explicit layer sizes are not specified in the actual code call
+
+Exploration strategy:
+- entropy regularization via ent_coef = 0.02
+- this is the actual exploration mechanism implemented in the code
+
+Training callback:
+- logs timestep, episode, reward, length
+- saves training_log.csv
+- computes reward_moving_avg
+
+2.8 Internal working in simple terms
+PPO learns a policy function that outputs action probabilities.
+
+The key PPO ideas actually used in the code:
+- policy is updated using trajectories
+- advantages are estimated using gamma and GAE lambda
+- update is clipped with clip_range
+- entropy is added to encourage exploration
+
+The code does not explicitly show the probability ratio formula in the custom training code, but PPO in SB3 uses the standard policy-gradient clipping mechanism internally.
+
+2.9 Step-by-step during training
+1. Environment starts in train mode.
+2. PPO initializes policy on MlpPolicy.
+3. For each rollout, it collects experiences.
+4. It computes discounted returns and advantages (through SB3 internals).
+5. It updates the policy with clipping.
+6. It keeps updates constrained by clipping range.
+7. It records episode stats.
+8. It continues until total_timesteps reached.
+9. Model is saved.
+10. Summary JSON is written.
+
+2.10 How evaluated
+The comparison script loads the trained PPO model and evaluates on held-out episodes.
+
+Evaluation uses:
+- model.predict(observation, deterministic=True)
+- model is run on eval environment with seed_start
+
+It evaluates 60 episodes by default.
+
+2.11 Evaluation metrics used
+From summarize() in trpo_experiment/evaluate_compare.py:
+- episodes
+- mean_episode_reward
+- std_episode_reward
+- cumulative_reward
+- mean_pest_before
+- mean_pest_after
+- pest_reduction_pct
+- mean_health_before
+- mean_health_after
+- health_improvement_pct
+- average_treatment_intensity
+- treatment_distribution_pct
+- treatment_changes_per_episode
+- mean_episode_length
+
+2.12 Result values from project
+PPO result row from all_comparison/comparison_summary.csv:
+- episodes: 60
+- mean_episode_reward: 74.55
+- std_episode_reward: 21.96
+- cumulative_reward: 4472.97
+- mean_pest_before: 49.43
+- mean_pest_after: 28.35
+- pest_reduction_pct: 42.65
+- mean_health_before: 52.8
+- mean_health_after: 59.93
+- health_improvement_pct: 13.5
+- average_treatment_intensity: 0.39
+- treatment_changes_per_episode: 7.23
+- mean_episode_length: 24.2
+- treatment_pct_no_treatment: 83.54
+- treatment_pct_low_treatment: 0.0
+- treatment_pct_medium_treatment: 9.92
+- treatment_pct_high_treatment: 6.54
+
+2.13 Meaning of PPO learned behavior
+PPO is conservative in the evaluation results.
+- It chooses no treatment 83.54% of the time
+- low treatment 0.0%
+- medium treatment 9.92%
+- high treatment 6.54%
+
+This means the PPO policy learned to prefer minimal intervention and only apply stronger treatment when necessary.
+
+This is consistent with the reward: treatment cost and overuse penalties discourage unnecessary spraying.
+
+2.14 Simple viva explanation
+PPO learns a policy that maps the crop state to a treatment action. It uses stable updates, clipping, and entropy regularization to choose actions that control pests while minimizing unnecessary treatment cost and crop damage.
+
+2.15 Likely viva questions and simple answers
+Q: What does PPO stand for?
+A: Proximal Policy Optimization.
+
+Q: Why is it called PPO?
+A: Because it updates the policy conservatively using clipping.
+
+Q: What is the action space?
+A: Discrete with four treatments.
+
+Q: What is the observation space?
+A: 9-dimensional normalized continuous vector.
+
+Q: Why does PPO prefer no treatment often?
+A: Because the reward penalizes treatment cost and overuse, and the evaluation results show a conservative policy.
+
+
+3. TRPO (Trust Region Policy Optimization)
+------------------------------------------
+
+3.1 What it is
+TRPO is a policy-gradient RL algorithm implemented through sb3_contrib.TRPO.
+
+The actual training call is in trpo_experiment/train_trpo.py.
+
+Hyperparameters in code:
+- learning_rate = 1e-3
+- n_steps = 1024
+- batch_size = 128
+- gamma = 0.99
+- gae_lambda = 0.95
+- target_kl = 0.01
+- cg_max_steps = 15
+- n_critic_updates = 10
+
+3.2 Environment used
+Same AgGymEnv from agrirl_env.py.
+
+Training uses:
+- AgGymEnv(mode="train", seed=seed)
+- wrapped with Monitor
+
+3.3 Observation space
+Same as PPO and DDQN:
+- Box(shape=(9,), low=0.0, high=1.0, dtype=np.float32)
+- exact nine normalized features listed above in the common section
+
+3.4 Action space
+Same as all models:
+- Discrete(4)
+- actions 0,1,2,3
+- names as above
+
+3.5 Reward function
+Same reward function in agrirl_env.py.
+
+Exact formula implemented in the environment is the same as described in the common section.
+
+3.6 Episode flow
+Same as all models.
+
+3.7 Training process
+Actual training values from trpo_experiment/train_trpo.py:
+- total_timesteps = 60000
+- seed = 42
+- policy = MlpPolicy
+- policy_kwargs = {"net_arch": {"pi": [64,64], "vf": [64,64]}}
+
+Exact hyperparameters used:
+- learning_rate: 1e-3
+- n_steps: 1024
+- batch_size: 128
+- gamma: 0.99
+- gae_lambda: 0.95
+- target_kl: 0.01
+- cg_max_steps: 15
+- n_critic_updates: 10
+
+Policy architecture:
+- MlpPolicy with separate 64x64 policy and value networks
+
+Exploration strategy:
+- not explicitly specified as entropy coefficient in this file
+- the policy is trained through TRPO’s trust-region updates
+
+3.8 Internal working in simple terms
+TRPO attempts to improve the policy while keeping the change small enough to satisfy a trust-region/KL constraint.
+
+The actual code includes:
+- target_kl = 0.01
+- this is the trust region constraint used in TRPO updates
+
+It uses advantages and critic estimates, and it restricts how far the new policy can move from the old one.
+
+3.9 Training step-by-step
+1. environment reset
+2. collect trajectories using policies
+3. compute advantages
+4. compute policy update using trust-region optimization
+5. enforce KL constraint
+6. update policy and value function
+7. record episode stats
+8. continue until total_timesteps reached
+9. save model and summary
+
+3.10 Evaluation
+Same evaluation script as the other algorithms.
+- 60 evaluation episodes
+- deterministic prediction
+- metrics computed from step and episode data
+
+3.11 Performance result values
+TRPO row from comparison_summary.csv:
+- episodes: 60
+- mean_episode_reward: 75.46
+- std_episode_reward: 22.87
+- cumulative_reward: 4527.56
+- mean_pest_before: 49.43
+- mean_pest_after: 22.27
+- pest_reduction_pct: 54.95
+- mean_health_before: 52.8
+- mean_health_after: 67.86
+- health_improvement_pct: 28.52
+- average_treatment_intensity: 0.5
+- treatment_changes_per_episode: 11.97
+- mean_episode_length: 24.2
+- treatment_pct_no_treatment: 72.25
+- treatment_pct_low_treatment: 7.3
+- treatment_pct_medium_treatment: 18.6
+- treatment_pct_high_treatment: 1.86
+
+3.12 Meaning of TRPO learned behavior
+TRPO is more balanced than PPO in the actual results:
+- 72.25% no treatment
+- 7.3% low
+- 18.6% medium
+- 1.86% high
+
+This means TRPO learns a more active but still controlled policy than PPO. It uses medium treatment more often than PPO, and still keeps high treatment rare.
+
+3.13 Simple viva explanation
+TRPO updates the policy while enforcing a KL-based trust region, making the learning process conservative and stable. In this agricultural task, it balances pest reduction and crop health while avoiding overly aggressive treatment.
+
+3.14 Likely viva questions and simple answers
+Q: What does TRPO optimize?
+A: It optimizes the policy while constraining the update size using a trust region / KL constraint.
+
+Q: What special parameter does TRPO use?
+A: target_kl = 0.01.
+
+Q: Why is it stable?
+A: Because the policy update is restricted by KL constraint.
+
+
+4. DDQN (Double Deep Q-Network)
+--------------------------------
+
+4.1 What it is
+DDQN is a value-based RL algorithm that learns Q-values for state-action pairs.
+
+The project defines a custom class DoubleDQN(DQN) in ddqn_experiment/train_ddqn.py.
+
+Important code from the custom class:
+- next_actions = self.q_net(replay_data.next_observations).argmax(dim=1, keepdim=True)
+- next_q_values = self.q_net_target(replay_data.next_observations)
+- target_q_values = replay_data.rewards + (1 - replay_data.dones) * discounts * next_q_values
+- current_q_values = self.q_net(replay_data.observations)
+- loss = F.smooth_l1_loss(current_q_values, target_q_values)
+
+This is Double DQN behavior:
+- action chosen by online Q-network
+- evaluated by target Q-network
+- reduces overestimation bias relative to standard DQN
+
+4.2 Environment used
+Same AgGymEnv custom environment.
+
+Training uses:
+- AgGymEnv(mode="train", seed=seed)
+- wrapped with Monitor
+
+4.3 Observation space
+Same 9-dimensional normalized continuous vector as the others.
+
+Exact same as common section.
+
+4.4 Action space
+Same Discrete(4) action space.
+
+Actions:
+- 0 No Treatment
+- 1 Low Treatment
+- 2 Medium Treatment
+- 3 High Treatment
+
+4.5 Reward function
+Same reward function from agrirl_env.py.
+
+4.6 Episode flow
+Same as common section.
+
+4.7 Training process
+From ddqn_experiment/train_ddqn.py:
+- total_timesteps = 60000
+- seed = 42
+- policy = MlpPolicy
+- network: policy_kwargs={"net_arch": [64,64]}
+
+Hyperparameters used:
+- learning_rate = 1e-3
+- buffer_size = 50000
+- learning_starts = 1000
+- batch_size = 64
+- tau = 1.0
+- gamma = 0.99
+- train_freq = 4
+- gradient_steps = 1
+- target_update_interval = 500
+- exploration_fraction = 0.3
+- exploration_final_eps = 0.05
+
+This is the actual training configuration.
+
+Exploration strategy:
+- epsilon-greedy exploration in DQN
+- actual values in code:
+  - exploration_fraction = 0.3
+  - exploration_final_eps = 0.05
+
+4.8 Internal working in simple terms
+DDQN learns a Q-function that estimates the value of choosing each action in each state.
+
+At each training step:
+- sample minibatch from replay buffer
+- select action using online Q-network
+- evaluate target value using target network
+- compute temporal-difference target
+- update online network
+- periodically sync target network
+
+This is the core Double-DQN idea.
+
+4.9 Training step-by-step
+1. initialize online Q-network and target Q-network
+2. interact with environment and store transitions in replay buffer
+3. when enough data exists, sample minibatch
+4. use online Q-network to choose next action
+5. use target Q-network to evaluate value of that action
+6. compute target Q-value using Bellman equation
+7. compare with current Q-value
+8. update online network with smooth L1 loss
+9. periodically update target network
+10. continue until total_timesteps reached
+
+4.10 Evaluation
+Same evaluation procedure as other algorithms.
+- 60 episodes on held-out environment
+- deterministic policy used during evaluation
+
+4.11 Performance values
+DDQN row from comparison_summary.csv:
+- episodes: 60
+- mean_episode_reward: 70.93
+- std_episode_reward: 25.12
+- cumulative_reward: 4256.02
+- mean_pest_before: 49.43
+- mean_pest_after: 15.58
+- pest_reduction_pct: 68.49
+- mean_health_before: 52.8
+- mean_health_after: 81.98
+- health_improvement_pct: 55.27
+- average_treatment_intensity: 0.78
+- treatment_changes_per_episode: 11.87
+- mean_episode_length: 24.2
+- treatment_pct_no_treatment: 27.75
+- treatment_pct_low_treatment: 68.73
+- treatment_pct_medium_treatment: 1.1
+- treatment_pct_high_treatment: 2.41
+
+4.12 Meaning of DDQN learned behavior
+DDQN’s learned policy is more active than PPO and TRPO.
+- No treatment: 27.75%
+- Low treatment: 68.73%
+- Medium treatment: 1.1%
+- High treatment: 2.41%
+
+This means DDQN strongly prefers low treatment compared to the other algorithms.
+
+It achieved the highest pest reduction and strongest health improvement in the reported comparison:
+- pest reduction: 68.49%
+- health improvement: 55.27%
+
+This suggests DDQN learned a more aggressive but still moderately selective treatment policy, especially favoring low treatment.
+
+4.13 Simple viva explanation
+DDQN learns a Q-value function for each state-action pair. It stores experiences in a replay buffer and updates a network to estimate which treatment action leads to the best future reward. Double DQN is used to reduce overestimation bias, making the estimates more reliable.
+
+4.14 Likely viva questions and simple answers
+Q: What is DDQN?
+A: Double Deep Q-Network, a value-based RL method.
+
+Q: How is overestimation reduced?
+A: By selecting actions with the online network and evaluating them with the target network.
+
+Q: What is the replay buffer?
+A: A memory of past transitions used for training.
+
+Q: What is epsilon-greedy exploration?
+A: The agent explores randomly with probability epsilon and exploits learned Q-values otherwise.
+
+
+5. Comparison of the three algorithms using actual results
+-----------------------------------------------------------
+
+Exact values from all_comparison/comparison_summary.csv:
+
+PPO:
+- mean_episode_reward = 74.55
+- std_episode_reward = 21.96
+- cumulative_reward = 4472.97
+- pest_reduction_pct = 42.65
+- health_improvement_pct = 13.5
+- average_treatment_intensity = 0.39
+- treatment_pct_no_treatment = 83.54
+- treatment_pct_low_treatment = 0.0
+- treatment_pct_medium_treatment = 9.92
+- treatment_pct_high_treatment = 6.54
+
+TRPO:
+- mean_episode_reward = 75.46
+- std_episode_reward = 22.87
+- cumulative_reward = 4527.56
+- pest_reduction_pct = 54.95
+- health_improvement_pct = 28.52
+- average_treatment_intensity = 0.5
+- treatment_pct_no_treatment = 72.25
+- treatment_pct_low_treatment = 7.3
+- treatment_pct_medium_treatment = 18.6
+- treatment_pct_high_treatment = 1.86
+
+DDQN:
+- mean_episode_reward = 70.93
+- std_episode_reward = 25.12
+- cumulative_reward = 4256.02
+- pest_reduction_pct = 68.49
+- health_improvement_pct = 55.27
+- average_treatment_intensity = 0.78
+- treatment_pct_no_treatment = 27.75
+- treatment_pct_low_treatment = 68.73
+- treatment_pct_medium_treatment = 1.1
+- treatment_pct_high_treatment = 2.41
+
+Observed from results:
+- TRPO has the highest mean episode reward: 75.46
+- TRPO also has the highest cumulative reward: 4527.56
+- DDQN achieves the largest pest reduction: 68.49%
+- DDQN achieves the largest health improvement: 55.27%
+- PPO has the lowest average treatment intensity: 0.39
+- PPO is the most conservative policy in the results
+- DDQN is the most treatment-active of the three in the reported evaluation summary
+- TRPO is in-between: moderate treatment intensity and strong overall reward
+
+Important: these are comparisons from the actual experimental results; no additional interpretation beyond the numerical outputs is required.
+
+
+6. Presentation / viva script for each member
+--------------------------------------------
+
+6.1 Member 1: Introduction and project overview
+"This project builds a custom agricultural RL environment for adaptive pest management. The environment receives crop and pest state, and the agent must choose one of four treatment actions. The main objective is to reduce pest damage while preserving crop health, while also penalizing unnecessary treatment and high costs. We compare three different RL algorithms: PPO, TRPO, and DDQN."
+
+6.2 Member 2: PPO explanation
+"PPO is a policy-gradient algorithm. It learns a policy that directly maps the observation to a treatment action. It uses a clipped objective to keep updates stable. In this project, PPO uses learning rate 3e-4, n_steps 512, batch_size 64, gamma 0.99, gae_lambda 0.95, and clip_range 0.20. The model is trained for 60000 timesteps. In evaluation, PPO achieves a mean episode reward of 74.55, pest reduction of 42.65%, and health improvement of 13.5%. The results show a conservative policy: 83.54% no-treatment decisions."
+
+6.3 Member 3: TRPO explanation
+"TRPO is another policy-gradient method, but it changes the policy while respecting a trust region using a KL constraint. In this project, TRPO uses learning rate 1e-3, n_steps 1024, batch_size 128, gamma 0.99, gae_lambda 0.95, target_kl 0.01, cg_max_steps 15, and n_critic_updates 10. It was trained for 60000 timesteps. In evaluation, TRPO achieves mean reward 75.46, pest reduction 54.95%, and health improvement 28.52%. The policy is more active than PPO but still avoids excessive treatment."
+
+6.4 Member 4: DDQN explanation
+"DDQN is a value-based method that learns Q-values for each state-action pair. It stores transitions in a replay buffer and updates a Q-network. The code implements Double DQN by using the online network to select actions and the target network to evaluate them. Training uses learning rate 1e-3, buffer_size 50000, learning_starts 1000, batch_size 64, gamma 0.99, and epsilon decay with exploration_fraction 0.3 and exploration_final_eps 0.05. In evaluation, DDQN achieves pest reduction 68.49% and health improvement 55.27%, which are the strongest among the three in the provided results."
+
+6.5 Member 5: Results comparison and conclusion
+"The evaluation results show that TRPO has the best mean reward and cumulative reward, while DDQN has the best pest reduction and health improvement. PPO is the most conservative and uses lowest treatment intensity. This indicates that the best algorithm depends on the goal: TRPO for stable overall reward, DDQN for stronger pest control and crop recovery, and PPO for low-intervention, conservative treatment strategy."
+
+
+7. Likely viva questions and answers
+------------------------------------
+
+Q1. What is the environment used in the project?
+A: A custom Gymnasium environment named AgGymEnv, implemented in agrirl_env.py.
+
+Q2. What is the observation space?
+A: 9-dimensional normalized continuous vector.
+
+Q3. What is the action space?
+A: Discrete(4): No Treatment, Low Treatment, Medium Treatment, High Treatment.
+
+Q4. What is the reward function?
+A: It rewards pest-control benefit and crop-health benefit, and penalizes treatment cost, over-treatment, and untreated severe pest conditions.
+
+Q5. What is PPO?
+A: A policy-gradient RL algorithm with clipping to keep updates stable.
+
+Q6. What is TRPO?
+A: A policy-gradient RL method that updates the policy under a trust-region/KL constraint.
+
+Q7. What is DDQN?
+A: A Q-learning based method that uses Double DQN and replay buffer to learn action values.
+
+Q8. Which algorithm has the best reward overall?
+A: TRPO, based on the reported mean episode reward and cumulative reward.
+
+Q9. Which algorithm gives the highest pest reduction?
+A: DDQN, based on the reported pest reduction percentage.
+
+Q10. Which algorithm is most conservative?
+A: PPO, based on the reported treatment distribution and low average treatment intensity.
+
+
+8. Final summary in one sentence
+--------------------------------
+
+This project implements a custom agricultural RL environment where PPO, TRPO, and DDQN learn to choose among four treatment intensities to reduce pest damage and maintain crop health while balancing treatment cost and unnecessary chemical use.
+
+
+9. Flow diagram for all algorithms
+----------------------------------
+
+State
+↓
+Agent selects action
+↓
+Environment executes action
+↓
+Reward calculated
+↓
+New state
+↓
+Experience stored/used
+↓
+Model updated
+↓
+Repeat
+
+This is the fundamental RL loop used by all three algorithms.
+
+
+10. Important note
+------------------
+
+The explanation above is intentionally limited to what is explicitly implemented in the code and results. If a value or detail is not specified in the code, it is not assumed or invented.
