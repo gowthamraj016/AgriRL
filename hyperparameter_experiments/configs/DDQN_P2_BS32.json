@@ -1,0 +1,24 @@
+{
+  "run_id": "DDQN_P2_BS32",
+  "algorithm": "DDQN",
+  "phase": "phase2_batch_gamma",
+  "timesteps": 25000,
+  "seed": 42,
+  "eval_split": "val",
+  "config": {
+    "learning_rate": 0.003,
+    "batch_size": 32,
+    "buffer_size": 50000,
+    "learning_starts": 1000,
+    "gamma": 0.99,
+    "train_freq": 4,
+    "gradient_steps": 1,
+    "target_update_interval": 500,
+    "exploration_fraction": 0.3,
+    "exploration_final_eps": 0.05,
+    "net_arch": [
+      64,
+      64
+    ]
+  }
+}

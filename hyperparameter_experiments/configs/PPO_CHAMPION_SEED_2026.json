@@ -1,0 +1,22 @@
+{
+  "run_id": "PPO_CHAMPION_SEED_2026",
+  "algorithm": "PPO",
+  "phase": "phase4_multi_seed",
+  "timesteps": 40000,
+  "seed": 2026,
+  "eval_split": "val",
+  "config": {
+    "learning_rate": 0.001,
+    "batch_size": 32,
+    "n_steps": 512,
+    "n_epochs": 10,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "ent_coef": 0.02,
+    "net_arch": [
+      64,
+      64
+    ]
+  }
+}

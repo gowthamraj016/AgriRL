@@ -1,0 +1,22 @@
+{
+  "run_id": "TRPO_CHAMPION_SEED_123",
+  "algorithm": "TRPO",
+  "phase": "phase4_multi_seed",
+  "timesteps": 40000,
+  "seed": 123,
+  "eval_split": "val",
+  "config": {
+    "learning_rate": 0.003,
+    "batch_size": 64,
+    "n_steps": 1024,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "target_kl": 0.01,
+    "cg_max_steps": 15,
+    "n_critic_updates": 10,
+    "net_arch": [
+      128,
+      128
+    ]
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "run_id": "PPO_P2_G95",
+  "algorithm": "PPO",
+  "phase": "phase2_batch_gamma",
+  "timesteps": 25000,
+  "seed": 42,
+  "eval_split": "val",
+  "config": {
+    "learning_rate": 0.001,
+    "batch_size": 64,
+    "n_steps": 512,
+    "n_epochs": 10,
+    "gamma": 0.95,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "ent_coef": 0.02,
+    "net_arch": [
+      64,
+      64
+    ]
+  }
+}

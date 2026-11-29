@@ -1,0 +1,22 @@
+{
+  "run_id": "PPO_P1_LR2",
+  "algorithm": "PPO",
+  "phase": "phase1_lr",
+  "timesteps": 25000,
+  "seed": 42,
+  "eval_split": "val",
+  "config": {
+    "batch_size": 64,
+    "n_steps": 512,
+    "n_epochs": 10,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_range": 0.2,
+    "ent_coef": 0.02,
+    "net_arch": [
+      64,
+      64
+    ],
+    "learning_rate": 0.0003
+  }
+}
