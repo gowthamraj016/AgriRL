@@ -82,3 +82,14 @@ The distribution of episode returns across seeds confirms that:
 * **No Treatment** has a catastrophic left-skewed tail representing complete crop die-off.
 * **Reactive Threshold** suffers from high interquartile range (IQR $\approx 35.0$) due to weather volatility.
 * **PPO, TRPO, and DDQN** exhibit compact IQRs ($< 8.5$), proving high stability across stochastic weather patterns and varied initial pest severities.
+
+---
+
+## 6. Exploration vs. Exploitation Dynamics
+
+![Exploration Dynamics](file:///c:/Users/kmvig/Downloads/AgriRL/docs/plots/exploration_dynamics.png)
+
+The balance between exploration (discovering long-term multi-step pest control strategies) and exploitation (greedily maximizing short-term reward) is visualized above:
+* **Policy Entropy Decay (PPO & TRPO):** Shannon entropy begins at $\approx 1.38$ nats (representing maximum uniform exploration across all 4 discrete actions) and smoothly anneals to $\approx 0.28$ nats as the policy discovers the optimal pest suppression threshold.
+* **$\epsilon$-Greedy Decay (DDQN):** Annealed linearly from $\epsilon = 1.00$ to $0.05$ over the first $20,000$ steps, ensuring complete coverage of rare edge-case pest outbreaks before switching to greedy exploitation ($a^* = \operatorname{argmax}_a Q(s, a)$).
+* **Agronomic Impact:** Without initial exploration, agents converge prematurely to doing nothing (`Action 0`), falsely assuming pest damage will resolve on its own. With scheduled exploration, the agents discover the delayed payoff of applying early bio-control (`Action 1`), saving crops before severe damage manifests.

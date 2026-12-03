@@ -1,68 +1,103 @@
 # System Architecture: AgriRL Multimodal Precision Agriculture
 
-## 1. High-Level Architecture Overview
+The **AgriRL** framework establishes an intelligent, closed-loop precision agriculture system for Integrated Pest Management (IPM). It bridges computer vision perception with sequential decision-making under uncertainty, balancing crop health preservation against pesticide costs and chemical drag.
 
-The AgriRL system integrates **Computer Vision (CV)** with **Deep Reinforcement Learning (DRL)** and an **Explainable Agricultural Environment Simulation Engine** for closed-loop pest management.
-
-```mermaid
-graph TD
-    A[Agricultural Image Upload] -->|RGB 224x224| B[Pest CNN: EfficientNet-B0]
-    B -->|Softmax 102 Probs| C[Multimodal State Concatenator]
-    D[Field Sensors & Agronomic State] -->|9-D Normalized Tabular| C
-    
-    C -->|111-D Observation| E[Multimodal RL Policy: PPO / TRPO / DDQN]
-    D -->|9-D Observation| F[Tabular RL Policy: PPO / TRPO / DDQN]
-    
-    E -->|Action 0-3| G[Explainable Farm Simulation Engine]
-    F -->|Action 0-3| G
-    
-    G -->|Transition Dynamics| H[Next Agricultural State & NDVI]
-    G -->|Transparent Decomposition| I[Step Reward Breakdown]
-    B -->|Gradient Hooks| J[Grad-CAM Saliency Visualizer]
-    
-    H --> K[Interactive Dashboard & Streamlit / FastAPI UI]
-    I --> K
-    J --> K
-```
+![System Architecture](file:///c:/Users/kmvig/Downloads/AgriRL/docs/plots/fig_5_1_system_architecture.png)
 
 ---
 
-## 2. Component Specifications
+## 1. Dual-Branch Perception-Decision Architecture
 
-### 2.1 Computer Vision Model (`models/pest_cnn.pt`)
-* **Architecture:** `torchvision.models.efficientnet_b0` with linear classification head (`in_features=1280`, `out_features=102`).
-* **Input:** RGB image resized to $256 \times 256$, center-cropped to $224 \times 224$, normalized with standard ImageNet statistics ($\mu = [0.485, 0.456, 0.406]$, $\sigma = [0.229, 0.224, 0.225]$).
-* **Output:** $(1, 102)$ softmax probability distribution representing pest species across the IP102 taxonomy.
-* **Explainability:** Grad-CAM hooks attached to the final convolutional feature block (`features[-1]`) computing activation gradients with respect to the top predicted class.
+The architecture decouples the problem into two complementary branches:
 
-### 2.2 Observation Spaces & Dimensional Isolation
-* **Tabular Space ($S_{\text{tab}} \in [0, 1]^9$):**
-  1. `crop_growth_stage` (0.0 to 1.0)
-  2. `pest_damage` (0.0 to 1.0)
-  3. `pest_pressure` (0.0 to 1.0)
-  4. `crop_health` (0.0 to 1.0)
-  5. `crop_stress` (0.0 to 1.0)
-  6. `soil_moisture` (0.0 to 1.0)
-  7. `temperature` (0.0 to 1.0)
-  8. `humidity` (0.0 to 1.0)
-  9. `ndvi` (0.0 to 1.0)
-* **Multimodal Vision Space ($S_{\text{multi}} \in [0, 1]^{111}$):**
-  $$S_{\text{multi}} = \left[ S_{\text{tab}}^{(1..9)}, \; P(\text{Pest}_0), P(\text{Pest}_1), \dots, P(\text{Pest}_{101}) \right]$$
-* **Integrity Guarantee:** Tabular checkpoints accept only 9-D inputs. Multimodal checkpoints accept only 111-D inputs. Any cross-dimensional feeding is blocked by strict shape validation.
+1. **Branch A (Visual Perception - CNN):**
+   - Operates on RGB leaf photographs from the field ($3 \times 128 \times 128$).
+   - Evaluates pest morphology using a lightweight residual convolutional network (`LightweightPestCNN`, ~1.2M parameters).
+   - Outputs a 7-dimensional softmax probability distribution across pest species ($\vec{p}_{\text{pest}}$) and derives an initial field infestation severity estimate.
+2. **Branch B (Agro-Climatic Telemetry & RL Decision):**
+   - Tracks 9 continuous physical parameters representing micro-climatic and soil conditions.
+   - Combines with the vision vector to form an observation vector for the RL policy.
+   - Outputs one of four treatment actions to control pest spread while minimizing economic expenditure and environmental phytotoxicity.
 
-### 2.3 Reinforcement Learning Policies
-1. **PPO (Proximal Policy Optimization):**
-   * Actor-critic MLP `[256, 128]`, clipped surrogate loss ($\epsilon = 0.20$), GAE $\lambda = 0.95$, $\gamma = 0.99$.
-2. **TRPO (Trust Region Policy Optimization):**
-   * Actor-critic MLP `[256, 128]`, conjugate gradient updates with hard KL-divergence constraint ($\delta_{\text{target}} = 0.01$).
-3. **DDQN (Double Deep Q-Network):**
-   * Deep Q-network MLP `[256, 128]`, experience replay buffer ($20,000$ transitions), target network sync every 500 steps, $\epsilon$-greedy decay schedule.
+---
 
-### 2.4 Simulation Engine Dynamics & Efficacy
-* **Treatment Actions:**
-  * `0`: No Action (Cost: 0.0, Base Efficacy: 0.0)
-  * `1`: Targeted Biological Control (Cost: 1.0, Base Efficacy: 0.35)
-  * `2`: Moderate Chemical Treatment (Cost: 2.5, Base Efficacy: 0.65)
-  * `3`: Intensive Chemical Treatment (Cost: 5.0, Base Efficacy: 0.90)
-* **Weather & Resurgence Modifiers:** High humidity ($>0.7$) and high heat ($>0.8$) reduce residual chemical persistence.
-* **Phytotoxicity:** Excessive intensive chemical treatment when pest damage is already low ($<0.20$) causes crop health penalties.
+## 2. State & Observation Space Definitions
+
+The environment supports two observation modes configured via `AgGymWrapperEnv(mode="multimodal" | "tabular")`:
+
+### A. 9-Dimensional Tabular State Vector ($s_{\text{tabular}} \in [0, 1]^9$)
+
+| Index | Feature Name | Raw Range | Normalization Formula | Description |
+| :---: | :--- | :---: | :---: | :--- |
+| `0` | **Pest Damage** | $0 \dots 100\%$ | $\text{pest} / 100.0$ | Current percentage of leaf/canopy area damaged by pests. |
+| `1` | **Crop Health** | $0 \dots 100\%$ | $\text{health} / 100.0$ | Overall plant vigor and photosynthetic capacity. |
+| `2` | **Crop Stress** | $0 \dots 100\%$ | $\text{stress} / 100.0$ | Biotic and abiotic stress index ($100 - \text{health}$). |
+| `3` | **Temperature** | $10 \dots 50^\circ\text{C}$ | $\text{temp} / 50.0$ | Ambient air temperature influencing pest metabolism. |
+| `4` | **Humidity** | $20 \dots 100\%$ | $\text{hum} / 100.0$ | Relative air humidity affecting fungal/pest multiplication. |
+| `5` | **Soil Moisture** | $10 \dots 100\%$ | $\text{soil} / 100.0$ | Volumetric root-zone moisture content. |
+| `6` | **NDVI** | $0.0 \dots 1.0$ | $\text{clip}(\text{ndvi}, 0, 1)$ | Normalized Difference Vegetation Index (greenness). |
+| `7` | **Growth Stage** | $1 \dots 4$ | $(\text{stage} - 1.0) / 3.0$ | Phenological stage: 1=Seedling, 2=Vegetative, 3=Flowering, 4=Maturity. |
+| `8` | **Pest Hotspots** | $0 \text{ or } 1$ | $1.0 \text{ if pest} > 50\%$ | Binary spatial cluster indicator of acute localized infestation. |
+
+### B. 16-Dimensional Multimodal State Vector ($s_{\text{multimodal}} \in [0, 1]^{16}$)
+
+Formed by concatenating the 9 tabular agro-climatic features with the 7-class pest classification probability distribution:
+$$s_{\text{multimodal}} = \big[ s_{\text{tabular}}[0 \dots 8], \; p_{\text{aphid}}, \; p_{\text{armyworm}}, \; p_{\text{beetle}}, \; p_{\text{mite}}, \; p_{\text{sawfly}}, \; p_{\text{stem\_borer}}, \; p_{\text{stem\_fly}} \big]$$
+
+---
+
+## 3. Action Space Definition
+
+The agent selects from $A \in \{0, 1, 2, 3\}$ discrete treatment intensities:
+
+| Action | Name | Financial Cost | Target Mechanism | Phytotoxicity Risk |
+| :---: | :--- | :---: | :--- | :---: |
+| `0` | **No Treatment** | \$0 | None; natural predators and crop defense only. | $0.00$ |
+| `1` | **Low Treatment** | \$1 | Bio-control (parasitoids, entomopathogens, neem/spot spray). | $0.02$ |
+| `2` | **Medium Treatment** | \$2 | Targeted chemical (translaminar / Bt formulations). | $0.08$ |
+| `3` | **High Treatment** | \$3 | Broad-spectrum knockdown synthetic chemical. | $0.18$ |
+
+### Agronomic Pest Efficacy Matrix
+
+Efficacy represents the proportion of active pest population suppressed by a treatment action:
+
+$$\mathbf{E} = \begin{pmatrix}
+0.00 & 0.00 & 0.00 & 0.00 & 0.00 & 0.00 & 0.00 \\
+0.78 & 0.32 & 0.35 & 0.75 & 0.35 & 0.15 & 0.18 \\
+0.72 & 0.82 & 0.75 & 0.68 & 0.80 & 0.65 & 0.68 \\
+0.92 & 0.94 & 0.90 & 0.88 & 0.92 & 0.86 & 0.88
+\end{pmatrix}$$
+
+Columns correspond to: `[aphid, armyworm, beetle, mite, sawfly, stem_borer, stem_fly]`.
+
+---
+
+## 4. Environmental State Transition Dynamics
+
+The micro-ecosystem updates at each discrete timestep $t \to t+1$ according to realistic agronomic differential rules:
+
+### A. Pest Population Dynamics
+$$\text{pest}_{t+1} = \text{clip}\Big(\text{pest}_t \cdot (1 - \text{eff}_t) + \Delta_{\text{reproduction}} \cdot (1 - 0.7 \cdot \text{eff}_t), \; 0.0, \; 100.0\Big)$$
+where reproductive pressure $\Delta_{\text{reproduction}}$ accelerates in warm, humid conditions:
+$$\Delta_{\text{reproduction}} = 6.5 \times \left(1.0 + 0.35 \times \frac{\text{temp}_t - 25.0}{15.0} + 0.25 \times \frac{\text{hum}_t - 60.0}{40.0}\right)$$
+
+### B. Crop Health Dynamics
+$$\text{health}_{t+1} = \text{clip}\Big(\text{health}_t + \Delta_{\text{recovery}} - \Delta_{\text{injury}} - \text{drag}_{\text{chemical}}, \; 0.0, \; 100.0\Big)$$
+* **Vegetative Recovery:** $\Delta_{\text{recovery}} = 2.5 \times \max\left(0, 1 - \frac{\text{pest}_{t+1}}{100}\right) \times \left(\frac{\text{soil}_t}{60.0}\right)$
+* **Biotic Injury:** $\Delta_{\text{injury}} = 6.5 \times \left(\frac{\text{pest}_{t+1}}{100}\right)$
+* **Chemical Phytotoxicity (Drag):** $\text{drag}_{\text{chemical}} = [0.0, 0.2, 0.8, 1.8][a_t]$
+
+### C. Weather & Soil Progression
+* **Temperature:** $\text{temp}_{t+1} = \text{temp}_t + \mathcal{N}(0, 1.2)^\circ\text{C}$
+* **Humidity:** $\text{hum}_{t+1} = \text{hum}_t + \mathcal{N}(0, 2.0)\%$
+* **Soil Moisture:** $\text{soil}_{t+1} = \text{soil}_t - 1.2 + 0.1 \times \text{rainfall}_t$
+
+---
+
+## 5. Episode Horizons & Termination Criteria
+
+* **Horizon:** Configurable from 5 to 200 sequential days (default: 25 days representing an active crop phenological cycle).
+* **Early Termination Conditions:**
+  1. Catastrophic crop collapse: $\text{health}_t \le 10.0\%$
+  2. Complete pest defoliation outbreak: $\text{pest}_t \ge 95.0\%$
+* **Task Success Criteria:** $\text{pest}_{T} \le 20.0\%$ AND $\text{health}_{T} \ge 70.0\%$ at harvest day $T$.
